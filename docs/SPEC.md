@@ -13,6 +13,7 @@ Principi:
 - **Write-once:** ogni file si scrive una volta e non si modifica né si sovrascrive più.
 - **Ordine logico con HLC:** tutte le modifiche si ordinano per (hlc, userId), mai per orologio di sistema.
 - **LWW ovunque:** per ogni valore vince la scrittura con l'ordine più alto. Niente DAG.
+- **Eliminazione logica:** niente si cancella fisicamente. Eliminare e archiviare sono flag, reversibili, e i dati restano su disco.
 - **Compattazione opzionale:** snapshot e indici velocizzano la lettura, ma il sistema è corretto anche senza.
 - **Lettore difensivo:** un file illeggibile si ignora e si riprova più tardi, non blocca nulla.
 
@@ -255,6 +256,7 @@ Un progetto può avere più board kanban. Cartella `boards/<boardUuid>/`: ogni d
 
 - **Stati e colonne sono indipendenti:** lo stato è del progetto, la colonna è della board. Ogni issue ha una **posizione per board** (`placement`, vedi *Metadati dei ticket*); spostare una card è un'azione manuale dell'utente e non cambia lo stato, a meno che la colonna di arrivo abbia una regola.
 - **Issue valide per una board:** solo le issue che soddisfano il `filter` della board vi compaiono, sub-issue comprese. Nella prima versione il filtro è `null`: tutte le issue e sub-issue del progetto sono valide per tutte le board del progetto.
+- **Issue archiviate:** non compaiono nella board; le azioni "archivia" sulla card e "archivia tutte le issue della colonna" sono descritte in *Eliminazione e archiviazione*.
 - **Colonna di default:** una issue valida senza `placement` per la board, o con un `placement` che punta a una colonna eliminata o inesistente, sta nella **colonna più a sinistra** (la prima per posizione tra quelle attive). Non si scrive niente per questo: è un calcolo del lettore.
 - **Regole di colonna:** una colonna può avere zero o più regole; non sono obbligatorie. Oggi l'unica prevista è `setStatus`: quando l'utente sposta a mano una card in quella colonna, lo stato della issue passa allo stato indicato dalla regola. Le regole non si applicano alla colonna di default né agli spostamenti di colonna fatti da altro che non sia lo spostamento manuale.
 - **Spostamento di una card:** un solo delta dei metadati con `set: { "placement.<boardId>": "<colId>" }` e, se la colonna ha `setStatus`, anche `status`.
@@ -286,6 +288,7 @@ Solo i campi cambiati. `set` per i valori singoli, `add`/`remove` per le liste.
 | `dependsOn` | lista di UUID di ticket | OR-set semplificato |
 | `parent` | UUID di ticket o `null` | LWW; la issue è una sub-issue del `parent` |
 | `placement.<boardId>` | id di colonna | LWW per board; assente = colonna di default della board |
+| `archived` | booleano | LWW; la issue è archiviata (vedi *Eliminazione e archiviazione*) |
 | `deleted` | booleano | LWW (tombstone) |
 
 Il primo delta di un ticket contiene tutti i campi iniziali. Lo `status` iniziale è il primo stato del progetto per posizione; se il ticket nasce da una colonna di una board, si scrive anche il suo `placement` e, se la colonna ha `setStatus`, lo `status` è quello della regola. L'owner è il reporter; l'`assignee` è un campo a parte e può restare vuoto. `priority`, `type` e `dueDate` non fanno parte della prima versione e si potranno aggiungere come campi LWW senza cambiare il resto.
@@ -360,11 +363,25 @@ Lo stato di ogni entità si ottiene con una sola funzione di riduzione sui suoi 
 
 **Liste (OR-set semplificato):** un valore è presente se esiste un `add` per quel valore con HLC maggiore di ogni `remove` per lo stesso valore. Due aggiunte concorrenti si salvano entrambe; una rimozione cancella solo le aggiunte che ha già visto. Vale per `labels`, `watchers` e `dependsOn`.
 
-**Tombstone:** un ticket si cancella con `set: { deleted: true }`, una board, una colonna o uno stato con `deleted: true`, un commento con `deleted: true`, un allegato con `active: false`. I file non si cancellano; li rimuove solo la compattazione.
+**Tombstone:** un ticket si elimina con `set: { deleted: true }`, una board, una colonna o uno stato con `deleted: true`, un commento con `deleted: true`, un allegato con `active: false`. Vedi *Eliminazione e archiviazione*.
 
 **Conflitto sulla descrizione:** se due versioni hanno lo stesso `basedOn`, qualcuno ha modificato in contemporanea. Vince comunque l'HLC più alto. La GUI mostra a chi ha perso un avviso non bloccante con il diff e due azioni: "ripristina la mia" o "unisci a mano". Entrambe creano una nuova versione con `basedOn` uguale alla vincente.
 
 **Relazioni:** dopo la riduzione dei metadati si applicano le regole su `parent` e `dependsOn` (nessun ciclo); le sub-issue e le dipendenze inverse ("blocca") si calcolano in H2 e non si scrivono mai.
+
+## Eliminazione e archiviazione
+
+**Eliminazione logica:** l'applicazione non cancella mai fisicamente dati di una entità (ticket, descrizioni, commenti, allegati, board, colonne, stati, utenti). Eliminare vuol dire scrivere un nuovo delta con il flag di tombstone (`deleted: true`, o `active: false` per gli allegati). Il flag si può riportare a `false` con un nuovo delta, quindi **ogni eliminazione è reversibile**: le entità eliminate sono nascoste dalle viste normali e consultabili in una vista "Eliminate", da cui si possono ripristinare. I binari degli allegati restano su disco. Una cancellazione fisica può avvenire solo fuori da Gira (SharePoint o OneDrive), con il versioning e il cestino di SharePoint come rete di sicurezza.
+
+**Archiviazione (come Trello):** un ticket si archivia con `set: { archived: true }` ed è un'azione distinta dall'eliminazione, pensata per togliere di mezzo il lavoro concluso senza buttarlo.
+
+- Una issue archiviata non compare nelle board né negli elenchi per default; si trova nella vista "Archiviate" (per progetto e, per le board, filtrabile per la colonna da cui proviene) e con filtri e ricerca quando si include esplicitamente l'archivio.
+- La posizione in colonna (`placement.<boardId>`) e lo stato non cambiano: **ripristinare** (`archived: false`) rimette la issue dove era, nella stessa colonna di ogni board.
+- L'archiviazione vale per tutto il progetto, non per una singola board: la issue sparisce da tutte le board.
+- **Archivia una issue:** dal dettaglio o dal menu della card.
+- **Archivia tutte le issue di una colonna:** azione del menu della colonna; archivia le issue valide che in quel momento stanno nella colonna (compresa la colonna di default per quelle senza `placement`) e non sono già archiviate. È un delta per issue; prima di eseguire si mostra il numero di issue coinvolte e si chiede conferma. Dopo l'azione la SPEC non tiene un "annulla" speciale: le issue si ripristinano dalla vista "Archiviate", anche in blocco per colonna di provenienza.
+- L'archiviazione non si propaga: archiviare un padre non archivia le sub-issue, e una issue archiviata non conta come "conclusa" per le dipendenze (conta solo lo stato `final`).
+- Una issue archiviata si può ancora commentare, modificare e ripristinare dal dettaglio; i watcher ricevono la novità come per qualsiasi altro cambio.
 
 ## Scrittura e lettura
 
@@ -372,7 +389,7 @@ Lo stato di ogni entità si ottiene con una sola funzione di riduzione sui suoi 
 
 1. Calcola l'HLC (regola 1) e genera il nome `<hlc>_<userId>_<rand>.json`.
 2. Scrivi il file una volta sola, completo. Se possibile scrivi su un nome temporaneo e rinomina; non è però una garanzia, perché il client di sync può propagare le due operazioni separatamente.
-3. Non riscrivere, non rinominare e non cancellare mai un file esistente (unica eccezione: la compattazione).
+3. Non riscrivere, non rinominare e non cancellare mai un file esistente. Eccezioni: la compattazione dei delta già incorporati in uno snapshot e i file di presenza, che sono effimeri.
 
 **Lettura difensiva:**
 
@@ -401,7 +418,7 @@ Un solo client designato (master) compatta una volta al giorno alle 15:00, quand
 - **Snapshot per ticket** (`meta/_snapshots/snapshot_<seq>.json`): stato corrente dei metadati e storico compresso delle modifiche (chi, cosa, quando) per l'audit.
 - **Indice globale del progetto** (`index/index_<seq>.json`): stato corrente dei metadati di tutti i ticket del progetto. La lista e la board lo caricano con un solo file.
 
-Descrizioni, commenti, allegati e i file di `project/`, `users/` e `boards/` non si compattano: sono pochi e piccoli, e tutte le versioni restano.
+Descrizioni, commenti, allegati e i file di `project/`, `users/` e `boards/` non si compattano: sono pochi e piccoli, e tutte le versioni restano. La compattazione non rimuove mai un'entità eliminata o archiviata: gli snapshot e l'indice includono anche i ticket con `deleted` o `archived` a `true`, con il loro stato, e ne restano intatte descrizioni, commenti e allegati.
 
 **Contenuto di uno snapshot:**
 

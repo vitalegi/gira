@@ -130,3 +130,23 @@ Decisioni di architettura di Gira, con le alternative scartate. Il dettaglio tec
 - Lo spostamento di una card in una colonna senza regole non cambia lo stato; il cambio di stato dal dettaglio non sposta la card.
 - Serve un dato in più sul ticket (`placement.<boardId>`) e uno spostamento scrive un solo delta, con stato e posizione insieme.
 - Il formato del `filter` e altre regole oltre `setStatus` restano da definire.
+
+## D8 – Eliminazione logica e archiviazione
+
+**Data:** 28/11/2026 · **Stato:** accettata
+
+**Contesto.** Lo storage è una cartella sincronizzata dove una cancellazione fisica si propaga a tutti i PC e non si ripete. Nei team serve anche togliere dalla vista il lavoro concluso senza perderlo.
+
+**Alternative scartate.** Cancellazione fisica dei file all'eliminazione: irreversibile e propagata subito da OneDrive a tutti. Archiviazione solo per board (una issue archiviata in una board e visibile in un'altra): complica il modello con un dato per board in più e non serve, dato che nella v1 tutte le board vedono le stesse issue.
+
+**Decisione.**
+
+- L'eliminazione è sempre **logica**: tombstone (`deleted`, `active: false`) reversibile. L'applicazione non cancella mai fisicamente i dati delle entità; la compattazione toglie solo i delta già incorporati negli snapshot e non rimuove mai ticket eliminati o archiviati.
+- L'**archiviazione** è un flag a parte (`archived`, LWW sul ticket), come Trello: la issue esce da board ed elenchi, resta consultabile e si ripristina nella stessa posizione. Si archivia una issue singola o tutte quelle di una colonna (un delta per issue).
+
+**Conseguenze.**
+
+- Un errore di eliminazione o archiviazione si corregge sempre con un nuovo delta.
+- I dati crescono solo; il peso resta contenuto perché gli snapshot comprimono i metadati.
+- L'archiviazione vale per tutto il progetto e non si propaga alle sub-issue; "archiviata" non significa "conclusa" per le dipendenze.
+- Archiviare tutta una colonna produce tanti delta quante sono le issue.
