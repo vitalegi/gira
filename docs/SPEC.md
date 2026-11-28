@@ -379,7 +379,7 @@ Lo stato di ogni entità si ottiene con una sola funzione di riduzione sui suoi 
 - La posizione in colonna (`placement.<boardId>`) e lo stato non cambiano: **ripristinare** (`archived: false`) rimette la issue dove era, nella stessa colonna di ogni board.
 - L'archiviazione vale per tutto il progetto, non per una singola board: la issue sparisce da tutte le board.
 - **Archivia una issue:** dal dettaglio o dal menu della card.
-- **Archivia tutte le issue di una colonna:** azione del menu della colonna; archivia le issue valide che in quel momento stanno nella colonna (compresa la colonna di default per quelle senza `placement`) e non sono già archiviate. È un delta per issue; prima di eseguire si mostra il numero di issue coinvolte e si chiede conferma. Dopo l'azione la SPEC non tiene un "annulla" speciale: le issue si ripristinano dalla vista "Archiviate", anche in blocco per colonna di provenienza.
+- **Archivia tutte le issue di una colonna:** azione del menu della colonna; archivia le issue valide che in quel momento stanno nella colonna (compresa la colonna di default per quelle senza `placement`) e non sono già archiviate. È un delta per issue; prima di eseguire si mostra il numero di issue coinvolte e si chiede conferma. Non c'è un "annulla" dedicato: le issue si ripristinano dalla vista "Archiviate", anche in blocco per colonna di provenienza.
 - L'archiviazione non si propaga: archiviare un padre non archivia le sub-issue, e una issue archiviata non conta come "conclusa" per le dipendenze (conta solo lo stato `final`).
 - Una issue archiviata si può ancora commentare, modificare e ripristinare dal dettaglio; i watcher ricevono la novità come per qualsiasi altro cambio.
 
