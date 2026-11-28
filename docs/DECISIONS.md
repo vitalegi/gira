@@ -50,7 +50,7 @@ Decisioni di architettura di Gira, con le alternative scartate. Il dettaglio tec
 
 ## D3 – Colonna = stato nella prima versione
 
-**Data:** 28/11/2026 · **Stato:** accettata
+**Data:** 28/11/2026 · **Stato:** superata da [D7](#d7--stati-del-progetto-posizione-per-board-e-regole-di-colonna)
 
 **Contesto.** Le board kanban hanno colonne scelte dall'utente. Serve capire come una colonna si lega allo stato di una issue.
 
@@ -80,18 +80,18 @@ Decisioni di architettura di Gira, con le alternative scartate. Il dettaglio tec
 - Dopo il confronto tra due PC dello stesso utente il duplicato si mostra con un suffisso.
 - La chiave del progetto è set-once: vale il primo delta in ordine `(hlc, userId)`.
 
-## D5 – Owner = reporter, nessun assegnatario nella prima versione
+## D5 – Owner = reporter, con assegnatario opzionale
 
-**Data:** 28/11/2026 · **Stato:** accettata
+**Data:** 28/11/2026 · **Stato:** accettata, rivista lo stesso giorno
 
 **Contesto.** I requisiti parlano di "owner" della issue. La SPEC iniziale aveva `assignee` e `reporter`.
 
-**Decisione.** L'owner è il reporter, impostato alla creazione sull'utente corrente. Il campo `assignee` esce dal modello della v1. Nessuna issue è "assegnata" a qualcuno: chi è interessato la segue come watcher.
+**Decisione.** L'owner è il reporter, impostato alla creazione sull'utente corrente e non più modificato. Il campo `assignee` resta nel modello come campo LWW opzionale: è chi ha in carico il lavoro. Una prima versione di questa decisione lo escludeva; è stato reintrodotto subito dopo.
 
 **Conseguenze.**
 
-- Un campo in meno e meno conflitti LWW.
-- Per sapere "chi la sta lavorando" si usano commenti, label e watcher; un assegnatario si potrà aggiungere come campo LWW senza cambiare il resto.
+- Owner e assegnatario sono concetti separati: la issue ha sempre un owner, non sempre un assegnatario.
+- L'assegnatario si cambia con le stesse regole LWW degli altri campi: con due modifiche concorrenti ne vince una.
 
 ## D6 – Notifiche solo in-app, calcolate in locale
 
@@ -108,3 +108,25 @@ Decisioni di architettura di Gira, con le alternative scartate. Il dettaglio tec
 - Nessun dato condiviso aggiuntivo e nessuna dipendenza esterna.
 - Si vede una novità solo mentre l'app è aperta o all'avvio successivo: niente avvisi a PC spento.
 - Lo stato "letto" è per installazione: sullo stesso utente da due PC non è sincronizzato.
+
+## D7 – Stati del progetto, posizione per board e regole di colonna
+
+**Data:** 28/11/2026 · **Stato:** accettata (sostituisce D3)
+
+**Contesto.** D3 faceva coincidere colonna e stato. Con più board nello stesso progetto, ogni board con colonne diverse avrebbe stati diversi e una issue sarebbe finita in "non mappate" nelle altre board. In più l'utente vuole spostare le card a mano, e non sempre cambiare stato.
+
+**Alternativa scartata: colonna = stato.** Nessun dato aggiuntivo, ma gli stati dipendono dalla board e la posizione di una card non può essere diversa dallo stato.
+
+**Decisione.**
+
+- Gli **stati** sono del progetto e si definiscono liberamente. `done` è obbligatorio, con id fisso, sempre `final` e non eliminabile.
+- Le **colonne** sono della board e non coincidono con gli stati. Ogni issue ha una posizione per board (`placement.<boardId>`, LWW), assente = colonna più a sinistra.
+- Le issue **valide** per una board dipendono dal `filter` della board; nella v1 il filtro è `null` e tutte le issue e sub-issue del progetto sono valide per tutte le board.
+- Le card si spostano **a mano**. Una colonna può avere **regole**, non obbligatorie; la sola prevista è `setStatus`, che al momento dello spostamento manuale cambia lo stato della issue nello stato indicato.
+
+**Conseguenze.**
+
+- Tutte le board del progetto vedono gli stessi stati e le stesse issue (con il filtro `null`).
+- Lo spostamento di una card in una colonna senza regole non cambia lo stato; il cambio di stato dal dettaglio non sposta la card.
+- Serve un dato in più sul ticket (`placement.<boardId>`) e uno spostamento scrive un solo delta, con stato e posizione insieme.
+- Il formato del `filter` e altre regole oltre `setStatus` restano da definire.
