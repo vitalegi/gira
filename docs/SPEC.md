@@ -96,7 +96,8 @@ Verifiche da fare prima di partire:
 | Ticket (chiave interna) | UUID v4, immutabile | Nome della cartella e riferimenti tra file |
 | Ticket (ID visibile) | `CHIAVE-USERID-N`, es. `GIRA-GIO-12` | Solo per mostrarlo e cercarlo |
 | Board, commento, allegato | UUID v4 | Nome della sottocartella |
-| Colonna di una board | `[a-z0-9_]{1,32}`, es. `in_progress` | Chiave nella board e valore di `status` dei ticket |
+| Stato (`status`) | `[a-z0-9_]{1,32}`, es. `in_progress` | Chiave dello stato nel progetto e valore di `status` dei ticket; `done` è riservato |
+| Colonna di una board | `c_<rand8>`, 8 caratteri base36 casuali | Chiave della colonna nella board e valore di `placement` dei ticket |
 | Versione (file) | `<hlc>_<userId>_<rand>` | Id univoco del delta, usato negli snapshot e in `basedOn` |
 
 **`userId`:** niente `_` e niente `-`, perché `_` separa i campi nei nomi dei file e `-` separa i campi nell'ID visibile. La normalizzazione del `user.name` di Windows porta in minuscolo e scarta i caratteri non ammessi.
@@ -128,13 +129,13 @@ Ogni path monitorato è la radice di un progetto. Ogni ticket è una cartella co
 ```text
 <radice progetto>/                           # = path monitorato
 ├── project/
-│   └── <hlc>_<userId>_<rand>.json           # delta del progetto: chiave e nome
+│   └── <hlc>_<userId>_<rand>.json           # delta del progetto: chiave, nome e stati
 ├── users/
 │   └── <userId>/
 │       └── <hlc>_<userId>_<rand>.json       # delta dell'utente: nome visualizzato
 ├── boards/
 │   └── <boardUuid>/
-│       └── <hlc>_<userId>_<rand>.json       # delta della board: nome e colonne
+│       └── <hlc>_<userId>_<rand>.json       # delta della board: nome, filtro e colonne
 ├── index/
 │   └── index_<seq>.json                     # stato corrente di tutti i ticket (snapshot)
 ├── presence/
@@ -186,7 +187,12 @@ Cartella `project/`: ogni delta contiene solo i campi cambiati, come per i metad
   "schemaVersion": 1,
   "hlc": "0001732829400123-0003",
   "author": "gio",
-  "set": { "key": "GIRA", "name": "Gira" }
+  "set": { "key": "GIRA", "name": "Gira" },
+  "statuses": {
+    "todo": { "name": "Da fare", "position": "a0" },
+    "in_progress": { "name": "In corso", "position": "a1" },
+    "done": { "name": "Fatto", "position": "a2", "final": true }
+  }
 }
 ```
 
@@ -194,6 +200,12 @@ Cartella `project/`: ogni delta contiene solo i campi cambiati, come per i metad
 | --- | --- | --- |
 | `key` | chiave progetto | **set-once:** vale il valore del primo delta in ordine `(hlc, userId)`; i successivi si ignorano |
 | `name` | stringa | LWW |
+| `statuses.<statusId>.name` | stringa | LWW per campo |
+| `statuses.<statusId>.position` | stringa ordinabile | LWW; il client genera una posizione tra i vicini; a parità si ordina per `statusId` |
+| `statuses.<statusId>.final` | booleano | LWW; lo stato è "concluso" |
+| `statuses.<statusId>.deleted` | booleano | LWW (tombstone) |
+
+**Stati del progetto:** ogni progetto definisce liberamente i propri stati, che sono la fonte dei valori di `status` dei ticket. Lo stato `done` è **obbligatorio**: ha id fisso, è sempre `final` e non si può eliminare (il lettore ignora `deleted` e `final: false` su `done`). I progetti nascono con `todo`, `in_progress` e `done`; il nome si può cambiare, l'id no. Altri stati si possono marcare `final`. Un ticket il cui `status` non corrisponde a nessuno stato attivo si mostra con il primo stato per posizione: il client chiede conferma prima di eliminare uno stato in uso. Un ticket nuovo parte dal primo stato per posizione, salvo scelta diversa.
 
 Un path è un progetto valido se `project/` contiene almeno un delta con `key`. Se due utenti inizializzano la stessa cartella contemporaneamente, vale la chiave del delta con ordine più basso: l'altro client la adotta alla prima lettura e, se aveva già scritto ticket con la sua chiave, i loro ID visibili restano com'erano (l'ID visibile è solo un'etichetta).
 
@@ -222,11 +234,11 @@ Un progetto può avere più board kanban. Cartella `boards/<boardUuid>/`: ogni d
   "boardId": "b41d…-uuid",
   "hlc": "0001732829400123-0003",
   "author": "gio",
-  "set": { "name": "Sprint 12", "deleted": false },
+  "set": { "name": "Sprint 12", "filter": null, "deleted": false },
   "columns": {
-    "todo": { "name": "Da fare", "position": "a0" },
-    "in_progress": { "name": "In corso", "position": "a1" },
-    "done": { "name": "Fatto", "position": "a2", "final": true }
+    "c_k3x9a1b2": { "name": "Da fare", "position": "a0", "rules": { "setStatus": "todo" } },
+    "c_p7m2q8w4": { "name": "In corso", "position": "a1", "rules": { "setStatus": "in_progress" } },
+    "c_z1n5v6t9": { "name": "Fatto", "position": "a2", "rules": { "setStatus": "done" } }
   }
 }
 ```
@@ -234,15 +246,19 @@ Un progetto può avere più board kanban. Cartella `boards/<boardUuid>/`: ogni d
 | Campo | Tipo | Regola |
 | --- | --- | --- |
 | `name` | stringa | LWW |
+| `filter` | filtro o `null` | LWW; definisce quali issue sono valide per la board. `null` = tutte le issue del progetto. Formato da definire (punto aperto) |
 | `deleted` | booleano | LWW (tombstone); eliminare una board non tocca i ticket |
 | `columns.<colId>.name` | stringa | LWW per campo |
 | `columns.<colId>.position` | stringa ordinabile | LWW; il client genera una posizione tra i vicini; a parità si ordina per `colId` |
-| `columns.<colId>.final` | booleano | LWW; la colonna rappresenta uno stato "concluso" |
+| `columns.<colId>.rules.setStatus` | id di stato o `null` | LWW; regola della colonna (vedi sotto) |
 | `columns.<colId>.deleted` | booleano | LWW (tombstone) |
 
-- **Colonna = stato (v1):** l'id della colonna (`colId`) è il valore di `status` dei ticket in quella colonna. L'id è stabile: rinominare una colonna cambia solo `name`, non tocca i ticket. Spostare una card in un'altra colonna scrive un delta dei metadati con `set: { status: "<colId>" }`.
-- Una board nuova parte con tre colonne predefinite, `todo`, `in_progress`, `done`, con questi id fissi: le board create dal modello predefinito condividono quindi gli stessi stati. Le colonne aggiunte dall'utente hanno id `c_<rand8>` (8 caratteri base36 casuali).
-- Un ticket con uno `status` che non corrisponde a nessuna colonna attiva della board compare in un'area "Non mappate" di quella board. Succede dopo l'eliminazione di una colonna o per colonne presenti solo in un'altra board.
+- **Stati e colonne sono indipendenti:** lo stato è del progetto, la colonna è della board. Ogni issue ha una **posizione per board** (`placement`, vedi *Metadati dei ticket*); spostare una card è un'azione manuale dell'utente e non cambia lo stato, a meno che la colonna di arrivo abbia una regola.
+- **Issue valide per una board:** solo le issue che soddisfano il `filter` della board vi compaiono, sub-issue comprese. Nella prima versione il filtro è `null`: tutte le issue e sub-issue del progetto sono valide per tutte le board del progetto.
+- **Colonna di default:** una issue valida senza `placement` per la board, o con un `placement` che punta a una colonna eliminata o inesistente, sta nella **colonna più a sinistra** (la prima per posizione tra quelle attive). Non si scrive niente per questo: è un calcolo del lettore.
+- **Regole di colonna:** una colonna può avere zero o più regole; non sono obbligatorie. Oggi l'unica prevista è `setStatus`: quando l'utente sposta a mano una card in quella colonna, lo stato della issue passa allo stato indicato dalla regola. Le regole non si applicano alla colonna di default né agli spostamenti di colonna fatti da altro che non sia lo spostamento manuale.
+- **Spostamento di una card:** un solo delta dei metadati con `set: { "placement.<boardId>": "<colId>" }` e, se la colonna ha `setStatus`, anche `status`.
+- Una board nuova parte con tre colonne predefinite (`Da fare`, `In corso`, `Fatto`) che hanno `setStatus` verso `todo`, `in_progress` e `done`: l'utente le può modificare, riordinare, eliminare, o togliere le regole. Una board deve avere almeno una colonna attiva.
 - Il riordino di colonne e le modifiche a colonne diverse si salvano entrambi; due modifiche concorrenti allo stesso campo della stessa colonna: ne vince una (LWW).
 
 ### Metadati dei ticket
@@ -252,7 +268,7 @@ Solo i campi cambiati. `set` per i valori singoli, `add`/`remove` per le liste.
 ```json
 {
   "...busta": "",
-  "set": { "status": "in_progress", "parent": "2a9e…-uuid" },
+  "set": { "status": "in_progress", "assignee": "mar", "parent": "2a9e…-uuid", "placement.b41d…-uuid": "c_p7m2q8w4" },
   "add": { "labels": ["bug"], "watchers": ["mar"], "dependsOn": ["c4d1…-uuid"] },
   "remove": { "labels": ["ui"] }
 }
@@ -262,19 +278,21 @@ Solo i campi cambiati. `set` per i valori singoli, `add`/`remove` per le liste.
 | --- | --- | --- |
 | `visibleId` | stringa | LWW, scritto solo alla creazione |
 | `title` | stringa | LWW |
-| `status` | id colonna | LWW |
+| `status` | id di stato del progetto | LWW |
 | `reporter` | userId | LWW, scritto solo alla creazione; è l'**owner** della issue |
+| `assignee` | userId o `null` | LWW; opzionale, chi ha in carico il lavoro |
 | `labels` | lista di stringhe | OR-set semplificato |
 | `watchers` | lista di userId | OR-set semplificato |
 | `dependsOn` | lista di UUID di ticket | OR-set semplificato |
 | `parent` | UUID di ticket o `null` | LWW; la issue è una sub-issue del `parent` |
+| `placement.<boardId>` | id di colonna | LWW per board; assente = colonna di default della board |
 | `deleted` | booleano | LWW (tombstone) |
 
-Il primo delta di un ticket contiene tutti i campi iniziali. Lo `status` di un ticket creato da una colonna è l'id di quella colonna, altrimenti `todo`. Non c'è un campo assegnatario: l'owner è il reporter. `priority`, `type` e `dueDate` non fanno parte della prima versione e si potranno aggiungere come campi LWW senza cambiare il resto.
+Il primo delta di un ticket contiene tutti i campi iniziali. Lo `status` iniziale è il primo stato del progetto per posizione; se il ticket nasce da una colonna di una board, si scrive anche il suo `placement` e, se la colonna ha `setStatus`, lo `status` è quello della regola. L'owner è il reporter; l'`assignee` è un campo a parte e può restare vuoto. `priority`, `type` e `dueDate` non fanno parte della prima versione e si potranno aggiungere come campi LWW senza cambiare il resto.
 
 **Regole sulle relazioni:**
 
-- Un ticket ha al più un `parent`, e una sub-issue non può avere a sua volta sub-issue (un solo livello). Il client impedisce di violarlo; se due scritture concorrenti lo violano, il lettore tratta come radice il ticket che ha sia padre sia figli, scartando il suo `parent`.
+- Un ticket ha al più un `parent`; una sub-issue può avere a sua volta sub-issue, senza limite di livelli.
 - `parent` e `dependsOn` non devono formare cicli. Il client impedisce di chiuderne uno; se due scritture concorrenti ne chiudono uno, il lettore ignora in modo deterministico l'arco con l'ordine `(hlc, userId)` più alto e lo segnala nella GUI.
 - Un riferimento a un ticket eliminato o inesistente si mostra come "non disponibile" e non blocca niente. I riferimenti restano dentro il progetto: nessun riferimento tra progetti.
 - Eliminare un ticket padre non elimina le sub-issue, che restano senza padre.
@@ -332,21 +350,21 @@ Lo stato di ogni entità si ottiene con una sola funzione di riduzione sui suoi 
 
 | Sezione | Unità LWW | Note |
 | --- | --- | --- |
-| Progetto | ogni singolo campo | `key` è set-once: vince il primo |
+| Progetto | ogni singolo campo, compresi i campi di ogni stato | `key` è set-once: vince il primo; `done` non si elimina |
 | Utenti | `displayName` | |
 | Board | ogni campo della board e di ogni colonna | colonne diverse si salvano entrambe |
-| Metadati | ogni singolo campo | modifiche concorrenti a campi diversi si salvano entrambe |
+| Metadati | ogni singolo campo, compreso ogni `placement.<boardId>` | modifiche concorrenti a campi diversi si salvano entrambe |
 | Descrizione | il testo intero | conflitto rilevato con `basedOn` |
 | Commenti | il commento intero | ordine di visualizzazione = HLC della prima versione |
 | Allegati | il JSON dell'allegato | il binario non partecipa |
 
 **Liste (OR-set semplificato):** un valore è presente se esiste un `add` per quel valore con HLC maggiore di ogni `remove` per lo stesso valore. Due aggiunte concorrenti si salvano entrambe; una rimozione cancella solo le aggiunte che ha già visto. Vale per `labels`, `watchers` e `dependsOn`.
 
-**Tombstone:** un ticket si cancella con `set: { deleted: true }`, una board o una colonna con `deleted: true`, un commento con `deleted: true`, un allegato con `active: false`. I file non si cancellano; li rimuove solo la compattazione.
+**Tombstone:** un ticket si cancella con `set: { deleted: true }`, una board, una colonna o uno stato con `deleted: true`, un commento con `deleted: true`, un allegato con `active: false`. I file non si cancellano; li rimuove solo la compattazione.
 
 **Conflitto sulla descrizione:** se due versioni hanno lo stesso `basedOn`, qualcuno ha modificato in contemporanea. Vince comunque l'HLC più alto. La GUI mostra a chi ha perso un avviso non bloccante con il diff e due azioni: "ripristina la mia" o "unisci a mano". Entrambe creano una nuova versione con `basedOn` uguale alla vincente.
 
-**Relazioni:** dopo la riduzione dei metadati si applicano le regole su `parent` e `dependsOn` (un solo livello, nessun ciclo); le sub-issue e le dipendenze inverse ("blocca") si calcolano in H2 e non si scrivono mai.
+**Relazioni:** dopo la riduzione dei metadati si applicano le regole su `parent` e `dependsOn` (nessun ciclo); le sub-issue e le dipendenze inverse ("blocca") si calcolano in H2 e non si scrivono mai.
 
 ## Scrittura e lettura
 
@@ -420,13 +438,14 @@ Descrizioni, commenti, allegati e i file di `project/`, `users/` e `boards/` non
 - Con modifiche concorrenti allo stesso campo, una si perde senza avviso (descrizione esclusa, che ha l'avviso).
 - La latenza dipende dal client OneDrive: da pochi secondi a minuti.
 - Il client OneDrive soffre con molti file piccoli: la compattazione è necessaria in pratica sopra qualche centinaio di ticket.
-- Lo stato di un ticket è un id di colonna: due board con colonne diverse non condividono gli stati. Un ticket è sempre in "Non mappate" nelle board che non hanno la sua colonna.
+- Stato e posizione in colonna sono indipendenti: cambiare lo stato dal dettaglio non sposta la card, e spostarla in una colonna senza regole non cambia lo stato.
 - Nessuno spostamento di un ticket tra progetti, e nessun riferimento (padre, dipendenza) tra progetti.
 
 **Punti aperti:**
 
 - [ ] Ricerca full-text su descrizioni e commenti: indice locale o sezione nell'indice globale. ID visibile, titolo e label si cercano già dall'indice.
-- [ ] Regole al cambio colonna (versione successiva): spostamento libero, e se definito lo stato cambia in uno scelto.
+- [ ] Formato del `filter` di una board: nella v1 è sempre `null` (tutte le issue del progetto).
+- [ ] Altre regole di colonna oltre `setStatus`.
 - [ ] Ordinamento manuale delle card dentro una colonna (oggi per ultima modifica).
 - [ ] Campi `priority`, `type`, `dueDate`.
 - [ ] Migrazione dello schema quando `schemaVersion` sale.
