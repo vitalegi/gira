@@ -47,3 +47,64 @@ Decisioni di architettura di Gira, con le alternative scartate. Il dettaglio tec
 - Una modifica fatta dopo averne letta un'altra viene sempre ordinata dopo, anche con orologi sfasati.
 - L'HLC resta leggibile come data, con un errore pari alla deriva degli orologi.
 - Ogni client deve persistere l'ultimo HLC (`state.json`) e allinearlo all'avvio.
+
+## D3 – Colonna = stato nella prima versione
+
+**Data:** 28/11/2026 · **Stato:** accettata
+
+**Contesto.** Le board kanban hanno colonne scelte dall'utente. Serve capire come una colonna si lega allo stato di una issue.
+
+**Alternativa scartata: posizione per board.** Ogni board avrebbe colonne proprie e ogni issue una posizione per ogni board, indipendente dallo stato. È più flessibile, ma richiede un nuovo dato "issue → colonna per board", l'ordinamento delle card e regole per tenere coerenti stato e posizione.
+
+**Decisione.** In v1 la colonna è lo stato: `status` di una issue è l'id della colonna, e spostare una card scrive `set: { status }` con le stesse regole LWW degli altri campi. L'id è stabile, il nome si cambia a parte. Le board nuove partono da colonne predefinite con id fissi (`todo`, `in_progress`, `done`), così le board create dal modello predefinito condividono gli stessi stati.
+
+**Conseguenze.**
+
+- Nessun dato nuovo oltre alla definizione delle board.
+- Due board con colonne diverse non condividono gli stati: una issue è in "Non mappate" nelle board che non hanno la sua colonna.
+- Più avanti si aggiungeranno regole al cambio colonna (spostamento libero e, se definito, cambio di stato a scelta): il modello attuale non lo impedisce, perché `status` resta un campo a sé.
+
+## D4 – ID visibile con chiave progetto e utente
+
+**Data:** 28/11/2026 · **Stato:** accettata
+
+**Contesto.** La SPEC iniziale usava `PREFISSO_UTENTE-NNNN`. Con l'introduzione dei progetti l'ID deve dire anche a quale progetto appartiene la issue.
+
+**Alternative scartate.** Solo il prefisso utente: nessuna indicazione del progetto. Solo la chiave progetto (`GIRA-12`): come in Jira, ma due utenti che creano nello stesso momento calcolano lo stesso numero e i duplicati sono frequenti.
+
+**Decisione.** `CHIAVEPROGETTO-USERID-N`, per esempio `GIRA-GIO-12`. `N` è il massimo esistente per la coppia (progetto, utente) più 1. Il numero lo calcola solo l'autore, quindi si hanno duplicati solo se lo stesso utente crea da due PC. L'ID resta un'etichetta: la chiave interna è l'UUID.
+
+**Conseguenze.**
+
+- `userId` non può contenere `_` e `-`, e la chiave progetto deve essere maiuscola e senza `-`.
+- Dopo il confronto tra due PC dello stesso utente il duplicato si mostra con un suffisso.
+- La chiave del progetto è set-once: vale il primo delta in ordine `(hlc, userId)`.
+
+## D5 – Owner = reporter, nessun assegnatario nella prima versione
+
+**Data:** 28/11/2026 · **Stato:** accettata
+
+**Contesto.** I requisiti parlano di "owner" della issue. La SPEC iniziale aveva `assignee` e `reporter`.
+
+**Decisione.** L'owner è il reporter, impostato alla creazione sull'utente corrente. Il campo `assignee` esce dal modello della v1. Nessuna issue è "assegnata" a qualcuno: chi è interessato la segue come watcher.
+
+**Conseguenze.**
+
+- Un campo in meno e meno conflitti LWW.
+- Per sapere "chi la sta lavorando" si usano commenti, label e watcher; un assegnatario si potrà aggiungere come campo LWW senza cambiare il resto.
+
+## D6 – Notifiche solo in-app, calcolate in locale
+
+**Data:** 28/11/2026 · **Stato:** accettata
+
+**Contesto.** I watcher hanno senso solo se sanno cosa è cambiato. La SPEC lasciava le notifiche come punto aperto, in un ambiente dove non c'è un server per inviarle.
+
+**Alternative scartate.** Notifiche di sistema Windows e email: richiedono permessi o servizi non disponibili in un ambiente blindato, e non c'è comunque un mittente centrale.
+
+**Decisione.** Le novità si calcolano dal backend locale: file di altri autori su ticket seguiti con HLC maggiore di quello già visto, che sta in `state.json`. Si mostrano come badge e pagina "Novità" nella SPA.
+
+**Conseguenze.**
+
+- Nessun dato condiviso aggiuntivo e nessuna dipendenza esterna.
+- Si vede una novità solo mentre l'app è aperta o all'avvio successivo: niente avvisi a PC spento.
+- Lo stato "letto" è per installazione: sullo stesso utente da due PC non è sincronizzato.

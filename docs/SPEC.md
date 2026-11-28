@@ -6,6 +6,8 @@
 
 Gira è un ticketing simil Jira per circa 10 utenti per progetto, senza server centrale: lo storage è una cartella SharePoint sincronizzata da OneDrive su ogni PC. Lo stato di ogni ticket converge da solo su tutti i client, senza lock e senza merge obbligatori.
 
+Ogni cartella monitorata è un **progetto** (stessa accezione di Jira): ha una chiave, un nome, le proprie issue e le proprie board kanban. Una installazione può monitorare più cartelle, quindi più progetti.
+
 Principi:
 
 - **Write-once:** ogni file si scrive una volta e non si modifica né si sovrascrive più.
@@ -16,15 +18,15 @@ Principi:
 
 ## Architettura e accesso ai file
 
-Ogni PC esegue un'istanza locale di Gira: un backend Quarkus che serve anche la SPA Vue. Il backend legge e scrive la cartella sincronizzata da OneDrive; non c'è un server centrale né Graph API.
+Ogni PC esegue un'istanza locale di Gira: un backend Quarkus che serve anche la SPA Vue. Il backend legge e scrive le cartelle sincronizzate da OneDrive; non c'è un server centrale né Graph API.
 
 | Componente | Ruolo | Persistenza |
 | --- | --- | --- |
-| Backend Quarkus | Accesso ai file con `java.nio`, `WatchService` sulla cartella, REST + SSE verso la SPA, compattazione con `@Scheduled` | nessuna propria |
+| Backend Quarkus | Accesso ai file con `java.nio`, un `WatchService` per ogni progetto, REST + SSE verso la SPA, compattazione con `@Scheduled` | nessuna propria |
 | SPA Vue | Build statica servita da Quarkus (`META-INF/resources`); parla solo con il backend locale | nessuna |
-| H2 in memoria | Stato ricostruito dei ticket, usato per board, filtri e ricerche | nessuna: si ricostruisce a ogni avvio |
+| H2 in memoria | Stato ricostruito di tutti i progetti, usato per elenchi, board, filtri e ricerche | nessuna: si ricostruisce a ogni avvio |
 | `state.json` locale | Configurazione e informazioni da conservare tra un avvio e l'altro | file in `%LOCALAPPDATA%\Gira\` |
-| Cartella sincronizzata | Unica fonte di verità condivisa | SharePoint via OneDrive |
+| Cartelle sincronizzate | Unica fonte di verità condivisa, una per progetto | SharePoint via OneDrive |
 
 **Contenuto di `state.json`:**
 
@@ -32,32 +34,51 @@ Ogni PC esegue un'istanza locale di Gira: un backend Quarkus che serve anche la 
 {
   "schemaVersion": 1,
   "userId": "gio",
-  "giraPath": "C:\\Users\\gio\\Intesa\\Team - Gira\\gira",
+  "displayName": "Giorgio Vitale",
   "port": 8765,
   "master": true,
   "hlc": "0001732829400123-0003",
-  "lastCompaction": "2026-11-28T14:00:00Z"
+  "projects": [
+    {
+      "path": "C:\\Users\\gio\\Intesa\\Team - Gira\\gira",
+      "lastCompaction": "2026-11-28T14:00:00Z"
+    }
+  ],
+  "lastProject": "C:\\Users\\gio\\Intesa\\Team - Gira\\gira",
+  "autoWatch": true,
+  "seen": { "7f3c…-uuid": "0001732829400123-0003" },
+  "savedFilters": []
 }
 ```
 
-- `userId` si propone dal `user.name` di Windows alla prima esecuzione e poi non si cambia.
-- `state.json` sta fuori dalla cartella sincronizzata e si riscrive con file temporaneo + `ATOMIC_MOVE`: è l'unico file sovrascritto, perché è locale.
-- L'`hlc` si salva prima di confermare ogni scrittura nella cartella condivisa.
+- `userId` è l'identificativo tecnico dell'utente (vedi *Identificativi*): si crea alla prima esecuzione e poi non si cambia. `displayName` è il nome mostrato e si può cambiare; la copia condivisa sta in `users/` (vedi *Utenti*).
+- `projects` è la lista dei path monitorati; ognuno è la radice di un progetto. Un path non può stare dentro un altro path monitorato. Si aggiunge e si rimuove a caldo; rimuovere un path non cancella nulla su disco.
+- `lastProject` è l'ultimo progetto aperto, `autoWatch` attiva il "segui automaticamente" (vedi *Watcher e novità*), `seen` e `savedFilters` sono preferenze e stato di lettura locali, mai condivisi.
+- `state.json` sta fuori dalle cartelle sincronizzate e si riscrive con file temporaneo + `ATOMIC_MOVE`: è l'unico file sovrascritto, perché è locale.
+- L'`hlc` si salva prima di confermare ogni scrittura in una cartella condivisa. L'HLC è unico per installazione, non per progetto.
+
+**Prima esecuzione** (se `state.json` non esiste), con una procedura guidata nella SPA:
+
+1. L'utente inserisce il nome visualizzato.
+2. Il sistema propone lo `userId` partendo dal `user.name` di Windows, normalizzato secondo le regole di *Identificativi*; l'utente lo può modificare solo in questa fase. Dopo il salvataggio non si cambia.
+3. L'utente aggiunge uno o più path da monitorare (si può fare anche dopo, dalle impostazioni).
+4. Per ogni path il sistema riconosce il progetto esistente oppure propone di crearne uno (vedi *Progetti*) e registra l'utente in `users/`.
+5. Si scrive `state.json`.
 
 **Avvio:**
 
 1. Legge `state.json`.
-2. Carica in H2 l'ultimo indice globale e ci applica i delta dei metadati non inclusi.
+2. Per ogni progetto: carica in H2 l'ultimo indice globale e ci applica i delta dei metadati non inclusi. Un path non raggiungibile si segnala e non blocca gli altri.
 3. Allinea l'HLC al massimo trovato.
-4. Avvia il `WatchService`; descrizioni, commenti e allegati di un ticket si caricano in H2 alla prima apertura.
-5. Se `master` è attivo e l'ultima compattazione è di oltre 24 ore fa, compatta subito.
+4. Avvia un `WatchService` per progetto; descrizioni, commenti e allegati di un ticket si caricano in H2 alla prima apertura.
+5. Se `master` è attivo e l'ultima compattazione di un progetto è di oltre 24 ore fa, compatta subito quel progetto.
 
 **Distribuzione:**
 
 - Native image GraalVM (un solo `.exe`, senza Java sul PC) oppure jar con runtime ridotto da `jlink`.
 - Avvio automatico al login con un collegamento in `shell:startup`.
 - Bind solo su `127.0.0.1`, porta da `state.json`.
-- La cartella `gira/` va impostata su "Mantieni sempre su questo dispositivo", per evitare file segnaposto di Files On-Demand.
+- Ogni cartella di progetto va impostata su "Mantieni sempre su questo dispositivo", per evitare file segnaposto di Files On-Demand.
 
 Verifiche da fare prima di partire:
 
@@ -70,12 +91,17 @@ Verifiche da fare prima di partire:
 
 | Identificativo | Formato | Uso |
 | --- | --- | --- |
+| Utente (`userId`) | `[a-z0-9]{2,16}`, es. `gio` | Nei nomi dei file, nell'`author`, nelle liste (watcher) |
+| Chiave progetto | `[A-Z][A-Z0-9]{1,9}`, es. `GIRA` | Nell'ID visibile dei ticket |
 | Ticket (chiave interna) | UUID v4, immutabile | Nome della cartella e riferimenti tra file |
-| Ticket (ID visibile) | `PREFISSO_UTENTE-NNNN`, es. `GIO-0042` | Solo per mostrarlo e cercarlo |
-| Commento, allegato | UUID v4 | Nome della sottocartella |
+| Ticket (ID visibile) | `CHIAVE-USERID-N`, es. `GIRA-GIO-12` | Solo per mostrarlo e cercarlo |
+| Board, commento, allegato | UUID v4 | Nome della sottocartella |
+| Colonna di una board | `[a-z0-9_]{1,32}`, es. `in_progress` | Chiave nella board e valore di `status` dei ticket |
 | Versione (file) | `<hlc>_<userId>_<rand>` | Id univoco del delta, usato negli snapshot e in `basedOn` |
 
-L'ID visibile si calcola come massimo `NNNN` esistente per quel prefisso + 1, cercando tra i ticket presenti. Con due PC dello stesso utente può nascere un duplicato: la verità resta l'UUID, e la GUI mostra il duplicato con un suffisso (es. `GIO-0042·2`).
+**`userId`:** niente `_` e niente `-`, perché `_` separa i campi nei nomi dei file e `-` separa i campi nell'ID visibile. La normalizzazione del `user.name` di Windows porta in minuscolo e scarta i caratteri non ammessi.
+
+**ID visibile:** `N` è il massimo `N` esistente per la coppia (chiave progetto, userId) più 1, cercando tra i ticket presenti; lo `userId` si mostra in maiuscolo. Con due PC dello stesso utente può nascere un duplicato: la verità resta l'UUID, e la GUI mostra il duplicato con un suffisso (es. `GIRA-GIO-12·2`). L'ID visibile non cambia se il ticket viene modificato, e non esiste lo spostamento di un ticket tra progetti.
 
 `rand` sono 4 caratteri base36 casuali: garantiscono l'unicità anche se lo stesso utente scrive da due PC con lo stesso HLC.
 
@@ -91,20 +117,28 @@ Ogni scrittura ha un HLC `(l, c)`: `l` è un epoch in millisecondi, `c` è un co
 2. **Lettura di un delta altrui `(l', c')`:** se `l' > l` allora `l = l', c = c'`; se `l' == l` allora `c = max(c, c')`. La scrittura successiva passa dalla regola 1 e finisce quindi dopo ciò che si è visto.
 3. **Ordine totale:** si confronta `(hlc, userId)`; lo `userId` serve solo per i pareggi.
 
-**Persistenza:** lo stato `(l, c)` sta in state.json e si salva prima di confermare ogni scrittura. All'avvio si allinea al massimo HLC trovato tra i file letti.
+**Persistenza:** lo stato `(l, c)` sta in state.json e si salva prima di confermare ogni scrittura. All'avvio si allinea al massimo HLC trovato tra i file letti, di tutti i progetti.
 
 Per la visualizzazione `l` si mostra come data, con un errore pari alla deriva degli orologi dei client.
 
 ## Struttura delle cartelle
 
-Ogni ticket è una cartella con il suo UUID e quattro sezioni indipendenti. Indice globale e presenza stanno fuori dai ticket.
+Ogni path monitorato è la radice di un progetto. Ogni ticket è una cartella con il suo UUID e quattro sezioni indipendenti. Progetto, utenti, board, indice globale e presenza stanno fuori dai ticket.
 
 ```text
-gira/
+<radice progetto>/                           # = path monitorato
+├── project/
+│   └── <hlc>_<userId>_<rand>.json           # delta del progetto: chiave e nome
+├── users/
+│   └── <userId>/
+│       └── <hlc>_<userId>_<rand>.json       # delta dell'utente: nome visualizzato
+├── boards/
+│   └── <boardUuid>/
+│       └── <hlc>_<userId>_<rand>.json       # delta della board: nome e colonne
 ├── index/
-│   └── index_<seq>.json                 # stato corrente di tutti i ticket (snapshot)
+│   └── index_<seq>.json                     # stato corrente di tutti i ticket (snapshot)
 ├── presence/
-│   └── <ticketUuid>_<userId>_<hlc>.json # "sta modificando", con scadenza
+│   └── <ticketUuid>_<userId>_<hlc>.json     # "sta modificando", con scadenza
 └── tickets/
     └── <ticketUuid>/
         ├── meta/
@@ -124,13 +158,13 @@ gira/
 Regole sui nomi:
 
 - Vietati i caratteri `" * : < > ? / \ |`, gli spazi iniziali o finali e i nomi che finiscono con un punto.
-- Il percorso completo deve restare sotto i 400 caratteri: per questo la cartella del ticket è solo l'UUID, senza ID visibile.
+- Il percorso completo deve restare sotto i 400 caratteri, contando anche il path di sincronizzazione sul PC: per questo la cartella del ticket è solo l'UUID, senza ID visibile.
 - Il nome originale di un allegato sta nel suo JSON; su disco va il nome sanificato.
 - I `<seq>` degli snapshot hanno 6 cifre con zeri davanti (`index_000007.json`).
 
 ## Modello dati
 
-Ogni file ha la stessa busta; cambia solo il contenuto specifico della sezione.
+Ogni file ha la stessa busta; cambia solo il contenuto specifico della sezione. I file dei ticket portano `ticketId`, quelli delle board `boardId`; i file di progetto e utenti non hanno un id di entità, perché l'entità è data dalla cartella.
 
 ```json
 {
@@ -143,15 +177,83 @@ Ogni file ha la stessa busta; cambia solo il contenuto specifico della sezione.
 
 L'id del file è il suo nome senza estensione. L'HLC si ripete dentro il file: il nome da solo non basta come fonte. Per l'autore fa fede il `createdBy` di SharePoint (vedi Sicurezza).
 
-### Metadati
+### Progetto
+
+Cartella `project/`: ogni delta contiene solo i campi cambiati, come per i metadati dei ticket.
+
+```json
+{
+  "schemaVersion": 1,
+  "hlc": "0001732829400123-0003",
+  "author": "gio",
+  "set": { "key": "GIRA", "name": "Gira" }
+}
+```
+
+| Campo | Tipo | Regola |
+| --- | --- | --- |
+| `key` | chiave progetto | **set-once:** vale il valore del primo delta in ordine `(hlc, userId)`; i successivi si ignorano |
+| `name` | stringa | LWW |
+
+Un path è un progetto valido se `project/` contiene almeno un delta con `key`. Se due utenti inizializzano la stessa cartella contemporaneamente, vale la chiave del delta con ordine più basso: l'altro client la adotta alla prima lettura e, se aveva già scritto ticket con la sua chiave, i loro ID visibili restano com'erano (l'ID visibile è solo un'etichetta).
+
+### Utenti
+
+Cartella `users/<userId>/`: un utente scrive solo nella propria sottocartella, all'inizializzazione e a ogni cambio di nome.
+
+```json
+{
+  "schemaVersion": 1,
+  "hlc": "0001732829400123-0003",
+  "author": "gio",
+  "set": { "displayName": "Giorgio Vitale" }
+}
+```
+
+`displayName` è LWW. L'elenco degli utenti di un progetto è l'elenco delle sottocartelle di `users/`; chi non ha ancora sincronizzato la propria compare con lo `userId` come nome. Alimenta la selezione dei watcher, i filtri per reporter e la visualizzazione di autori e watcher.
+
+### Board e colonne
+
+Un progetto può avere più board kanban. Cartella `boards/<boardUuid>/`: ogni delta contiene solo i campi cambiati.
+
+```json
+{
+  "schemaVersion": 1,
+  "boardId": "b41d…-uuid",
+  "hlc": "0001732829400123-0003",
+  "author": "gio",
+  "set": { "name": "Sprint 12", "deleted": false },
+  "columns": {
+    "todo": { "name": "Da fare", "position": "a0" },
+    "in_progress": { "name": "In corso", "position": "a1" },
+    "done": { "name": "Fatto", "position": "a2", "final": true }
+  }
+}
+```
+
+| Campo | Tipo | Regola |
+| --- | --- | --- |
+| `name` | stringa | LWW |
+| `deleted` | booleano | LWW (tombstone); eliminare una board non tocca i ticket |
+| `columns.<colId>.name` | stringa | LWW per campo |
+| `columns.<colId>.position` | stringa ordinabile | LWW; il client genera una posizione tra i vicini; a parità si ordina per `colId` |
+| `columns.<colId>.final` | booleano | LWW; la colonna rappresenta uno stato "concluso" |
+| `columns.<colId>.deleted` | booleano | LWW (tombstone) |
+
+- **Colonna = stato (v1):** l'id della colonna (`colId`) è il valore di `status` dei ticket in quella colonna. L'id è stabile: rinominare una colonna cambia solo `name`, non tocca i ticket. Spostare una card in un'altra colonna scrive un delta dei metadati con `set: { status: "<colId>" }`.
+- Una board nuova parte con tre colonne predefinite, `todo`, `in_progress`, `done`, con questi id fissi: le board create dal modello predefinito condividono quindi gli stessi stati. Le colonne aggiunte dall'utente hanno id `c_<rand8>` (8 caratteri base36 casuali).
+- Un ticket con uno `status` che non corrisponde a nessuna colonna attiva della board compare in un'area "Non mappate" di quella board. Succede dopo l'eliminazione di una colonna o per colonne presenti solo in un'altra board.
+- Il riordino di colonne e le modifiche a colonne diverse si salvano entrambi; due modifiche concorrenti allo stesso campo della stessa colonna: ne vince una (LWW).
+
+### Metadati dei ticket
 
 Solo i campi cambiati. `set` per i valori singoli, `add`/`remove` per le liste.
 
 ```json
 {
   "...busta": "",
-  "set": { "status": "IN_PROGRESS", "assignee": "mar" },
-  "add": { "labels": ["bug"] },
+  "set": { "status": "in_progress", "parent": "2a9e…-uuid" },
+  "add": { "labels": ["bug"], "watchers": ["mar"], "dependsOn": ["c4d1…-uuid"] },
   "remove": { "labels": ["ui"] }
 }
 ```
@@ -160,15 +262,22 @@ Solo i campi cambiati. `set` per i valori singoli, `add`/`remove` per le liste.
 | --- | --- | --- |
 | `visibleId` | stringa | LWW, scritto solo alla creazione |
 | `title` | stringa | LWW |
-| `status` | enum | LWW |
-| `priority` | enum | LWW |
-| `type` | enum (bug, task, story…) | LWW |
-| `assignee`, `reporter` | userId | LWW |
-| `dueDate` | data ISO `YYYY-MM-DD` | LWW |
+| `status` | id colonna | LWW |
+| `reporter` | userId | LWW, scritto solo alla creazione; è l'**owner** della issue |
 | `labels` | lista di stringhe | OR-set semplificato |
+| `watchers` | lista di userId | OR-set semplificato |
+| `dependsOn` | lista di UUID di ticket | OR-set semplificato |
+| `parent` | UUID di ticket o `null` | LWW; la issue è una sub-issue del `parent` |
 | `deleted` | booleano | LWW (tombstone) |
 
-Il primo delta di un ticket contiene tutti i campi iniziali.
+Il primo delta di un ticket contiene tutti i campi iniziali. Lo `status` di un ticket creato da una colonna è l'id di quella colonna, altrimenti `todo`. Non c'è un campo assegnatario: l'owner è il reporter. `priority`, `type` e `dueDate` non fanno parte della prima versione e si potranno aggiungere come campi LWW senza cambiare il resto.
+
+**Regole sulle relazioni:**
+
+- Un ticket ha al più un `parent`, e una sub-issue non può avere a sua volta sub-issue (un solo livello). Il client impedisce di violarlo; se due scritture concorrenti lo violano, il lettore tratta come radice il ticket che ha sia padre sia figli, scartando il suo `parent`.
+- `parent` e `dependsOn` non devono formare cicli. Il client impedisce di chiuderne uno; se due scritture concorrenti ne chiudono uno, il lettore ignora in modo deterministico l'arco con l'ordine `(hlc, userId)` più alto e lo segnala nella GUI.
+- Un riferimento a un ticket eliminato o inesistente si mostra come "non disponibile" e non blocca niente. I riferimenti restano dentro il progetto: nessun riferimento tra progetti.
+- Eliminare un ticket padre non elimina le sub-issue, che restano senza padre.
 
 ### Descrizione
 
@@ -213,6 +322,8 @@ Il binario non cambia mai. Le versioni del JSON gestiscono nome e visibilità; s
 }
 ```
 
+Un allegato è scaricabile solo quando il file binario esiste con `size` e `sha256` corrispondenti: finché il sync non lo ha completato, o se l'hash non torna, la GUI lo segnala come "in sincronizzazione".
+
 ## Calcolo dello stato
 
 Lo stato di ogni entità si ottiene con una sola funzione di riduzione sui suoi file, ordinati per `(hlc, userId)`. L'ordine di arrivo dei file non conta: tutti i client arrivano allo stesso risultato.
@@ -221,16 +332,21 @@ Lo stato di ogni entità si ottiene con una sola funzione di riduzione sui suoi 
 
 | Sezione | Unità LWW | Note |
 | --- | --- | --- |
+| Progetto | ogni singolo campo | `key` è set-once: vince il primo |
+| Utenti | `displayName` | |
+| Board | ogni campo della board e di ogni colonna | colonne diverse si salvano entrambe |
 | Metadati | ogni singolo campo | modifiche concorrenti a campi diversi si salvano entrambe |
 | Descrizione | il testo intero | conflitto rilevato con `basedOn` |
 | Commenti | il commento intero | ordine di visualizzazione = HLC della prima versione |
 | Allegati | il JSON dell'allegato | il binario non partecipa |
 
-**Liste (OR-set semplificato):** un valore è presente se esiste un `add` per quel valore con HLC maggiore di ogni `remove` per lo stesso valore. Due aggiunte concorrenti si salvano entrambe; una rimozione cancella solo le aggiunte che ha già visto.
+**Liste (OR-set semplificato):** un valore è presente se esiste un `add` per quel valore con HLC maggiore di ogni `remove` per lo stesso valore. Due aggiunte concorrenti si salvano entrambe; una rimozione cancella solo le aggiunte che ha già visto. Vale per `labels`, `watchers` e `dependsOn`.
 
-**Tombstone:** un ticket si cancella con `set: { deleted: true }`, un commento con `deleted: true`, un allegato con `active: false`. I file non si cancellano; li rimuove solo la compattazione.
+**Tombstone:** un ticket si cancella con `set: { deleted: true }`, una board o una colonna con `deleted: true`, un commento con `deleted: true`, un allegato con `active: false`. I file non si cancellano; li rimuove solo la compattazione.
 
 **Conflitto sulla descrizione:** se due versioni hanno lo stesso `basedOn`, qualcuno ha modificato in contemporanea. Vince comunque l'HLC più alto. La GUI mostra a chi ha perso un avviso non bloccante con il diff e due azioni: "ripristina la mia" o "unisci a mano". Entrambe creano una nuova versione con `basedOn` uguale alla vincente.
+
+**Relazioni:** dopo la riduzione dei metadati si applicano le regole su `parent` e `dependsOn` (un solo livello, nessun ciclo); le sub-issue e le dipendenze inverse ("blocca") si calcolano in H2 e non si scrivono mai.
 
 ## Scrittura e lettura
 
@@ -249,16 +365,25 @@ Lo stato di ogni entità si ottiene con una sola funzione di riduzione sui suoi 
 
 **Presenza:** quando un utente apre la descrizione in modifica, il backend scrive `presence/<ticketUuid>_<userId>_<hlc>.json` con `expiresAt` a 5 minuti e la rinnova finché l'editor è aperto. Gli altri vedono "Marco sta modificando". È solo un avviso, non un lock: con il ritardo di sync non garantisce nulla. I file scaduti li cancella il loro autore.
 
+## Watcher e novità
+
+I watcher sono gli utenti nell'OR-set `watchers` del ticket. Le notifiche sono **solo in-app**: nessuna notifica di sistema, nessuna email.
+
+- Con `autoWatch` attivo, creare un ticket o commentarlo aggiunge l'utente ai watcher.
+- Una **novità** è un file di un altro autore (delta dei metadati, nuova versione della descrizione, commento, allegato) su un ticket seguito dall'utente, con HLC maggiore di `seen[ticketUuid]` in `state.json`. Se `seen` non ha la voce, vale l'HLC dell'`add` con cui l'utente ha iniziato a seguire il ticket.
+- Aprire il ticket aggiorna `seen[ticketUuid]` all'HLC massimo visto; la pagina "Novità" e il badge sono calcolati in H2 dal backend locale e non si condividono.
+- Le proprie modifiche non generano novità; la voce di `seen` di un ticket eliminato si pota.
+
 ## Compattazione e snapshot
 
-Un solo client designato (master) compatta una volta al giorno alle 15:00, quando il PC di lavoro è acceso. Se a quell'ora è spento, la compattazione parte al primo avvio successivo (vedi `lastCompaction` in `state.json`). Il backend la esegue con `@Scheduled(cron = "0 0 15 * * ?")`, solo se `master` è attivo. È solo un'ottimizzazione: se il master è spento il sistema resta corretto, solo più lento da caricare.
+Un solo client designato (master) compatta una volta al giorno alle 15:00, quando il PC di lavoro è acceso, **ogni progetto** monitorato in modo indipendente. Se a quell'ora è spento, la compattazione di un progetto parte al primo avvio successivo (vedi `lastCompaction` nella voce del progetto in `state.json`). Il backend la esegue con `@Scheduled(cron = "0 0 15 * * ?")`, solo se `master` è attivo. È solo un'ottimizzazione: se il master è spento il sistema resta corretto, solo più lento da caricare.
 
 **Due livelli:**
 
 - **Snapshot per ticket** (`meta/_snapshots/snapshot_<seq>.json`): stato corrente dei metadati e storico compresso delle modifiche (chi, cosa, quando) per l'audit.
-- **Indice globale** (`index/index_<seq>.json`): stato corrente dei metadati di tutti i ticket. La board lo carica con un solo file.
+- **Indice globale del progetto** (`index/index_<seq>.json`): stato corrente dei metadati di tutti i ticket del progetto. La lista e la board lo caricano con un solo file.
 
-Descrizioni, commenti e allegati non si compattano: tutte le versioni restano.
+Descrizioni, commenti, allegati e i file di `project/`, `users/` e `boards/` non si compattano: sono pochi e piccoli, e tutte le versioni restano.
 
 **Contenuto di uno snapshot:**
 
@@ -286,19 +411,22 @@ Descrizioni, commenti e allegati non si compattano: tutte le versioni restano.
 
 - `author` e lo `userId` nel nome sono dichiarati dal client. Per l'audit fa fede il `createdBy` di SharePoint, leggibile dalle proprietà del file.
 - Chiunque abbia accesso alla libreria può modificare o cancellare file, e una cancellazione locale si propaga a tutti. Il versioning e il cestino di SharePoint fanno da backup.
-- Nessuna autorizzazione applicativa: i permessi sono quelli della libreria.
+- Nessuna autorizzazione applicativa: i permessi sono quelli della libreria (e quindi della cartella di ogni progetto).
 - Il server locale ascolta solo su `127.0.0.1` e rifiuta ogni richiesta con `Origin` o `Host` diversi da `localhost:<port>`: protegge dalle richieste di altri siti aperti nel browser e dal DNS rebinding.
+- La descrizione e i commenti sono Markdown: il rendering sanifica l'HTML, perché il contenuto viene da altri utenti.
 
 **Limiti noti:**
 
 - Con modifiche concorrenti allo stesso campo, una si perde senza avviso (descrizione esclusa, che ha l'avviso).
 - La latenza dipende dal client OneDrive: da pochi secondi a minuti.
 - Il client OneDrive soffre con molti file piccoli: la compattazione è necessaria in pratica sopra qualche centinaio di ticket.
+- Lo stato di un ticket è un id di colonna: due board con colonne diverse non condividono gli stati. Un ticket è sempre in "Non mappate" nelle board che non hanno la sua colonna.
+- Nessuno spostamento di un ticket tra progetti, e nessun riferimento (padre, dipendenza) tra progetti.
 
 **Punti aperti:**
 
-- [ ] Notifiche (assegnazione, menzioni): nessun meccanismo previsto.
-- [ ] Ricerca full-text su descrizioni e commenti: indice locale o sezione nell'indice globale.
-- [ ] Elenco utenti e prefissi: file di configurazione del progetto o lista fissa.
-- [ ] Workflow degli stati: transizioni libere o vincolate.
+- [ ] Ricerca full-text su descrizioni e commenti: indice locale o sezione nell'indice globale. ID visibile, titolo e label si cercano già dall'indice.
+- [ ] Regole al cambio colonna (versione successiva): spostamento libero, e se definito lo stato cambia in uno scelto.
+- [ ] Ordinamento manuale delle card dentro una colonna (oggi per ultima modifica).
+- [ ] Campi `priority`, `type`, `dueDate`.
 - [ ] Migrazione dello schema quando `schemaVersion` sale.
